@@ -1229,6 +1229,9 @@ def run():
         done_pattern = detect_daily_sign_done_pattern(ctx.driver)
         if done_pattern:
             logger.info(f"今日已签到（每日签到模块检测到：{done_pattern}），跳过签到流程")
+            current_points = read_current_points(ctx, timeout=timeout)
+            if current_points is not None:
+                logger.info(f"当前剩余积分: {current_points:,} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
             success = True
             return
 
