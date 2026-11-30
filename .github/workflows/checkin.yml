@@ -54,6 +54,7 @@ jobs:
         RAINYUN_PWD: ${{ secrets.RAINYUN_PWD }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_USER_ID: ${{ secrets.TG_USER_ID }}
+        QYWX_KEY: ${{ secrets.QYWX_KEY }}
         CAPTCHA_RETRY_LIMIT: "5"
 
     - name: 上传验证码调试图 (账号1)
@@ -98,10 +99,11 @@ jobs:
     - name: 运行 (账号2) — Xvfb 真实渲染
       run: xvfb-run -a -s "-screen 0 1920x1080x24" python -u rainyun.py
       env:
-        RAINYUN_USER: ${{ secrets.RAINYUN_USER_2 }}
-        RAINYUN_PWD: ${{ secrets.RAINYUN_PWD_2 }}
+        RAINYUN_USER: ${{ secrets.RAINYUN_USER_1 }}
+        RAINYUN_PWD: ${{ secrets.RAINYUN_PWD_1 }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_USER_ID: ${{ secrets.TG_USER_ID }}
+        QYWX_KEY: ${{ secrets.QYWX_KEY }}
         CAPTCHA_RETRY_LIMIT: "5"
 
     - name: 上传验证码调试图 (账号2)
