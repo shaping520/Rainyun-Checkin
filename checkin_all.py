@@ -99,7 +99,8 @@ def main() -> None:
             print(line, flush=True)
             results.append((label, False, [line]))
             continue
-        results.append(run_account(label, user, pwd))
+        ok, lines = run_account(label, user, pwd)
+        results.append((label, ok, lines))
 
     ok_count = sum(1 for _, ok, _ in results if ok)
     total = len(results)
