@@ -942,6 +942,18 @@ def switch_to_new_window_if_opened(driver: WebDriver, existing_handles: set[str]
     return True
 
 
+def save_screenshot(driver: WebDriver, name: str) -> None:
+    """保存页面截图到 captcha_debug/，供人工排查点击前后状态。"""
+    try:
+        os.makedirs("captcha_debug", exist_ok=True)
+        path = os.path.join("captcha_debug", name)
+        with open(path, "wb") as fh:
+            fh.write(driver.get_screenshot_as_png())
+        logger.info(f"已保存截图: {path}")
+    except Exception as e:
+        logger.warning(f"保存截图 {name} 失败: {e}")
+
+
 def log_sign_modal_diagnostic(driver: WebDriver, stage: str) -> None:
     """输出弹窗/奖励按钮状态诊断，帮助定位新版签到弹窗交互问题。"""
     try:
@@ -1045,6 +1057,7 @@ def click_daily_sign_reward_button(driver: WebDriver, timeout: int = 10) -> bool
     try:
         import time as _t
         _t.sleep(1.5)
+        save_screenshot(driver, "after_reward_click.png")
         log_sign_modal_diagnostic(driver, "点击奖励按钮后")
         log_browser_console_errors(reward_btn.parent)
     except Exception:
@@ -1243,6 +1256,7 @@ def run():
                     if not wait_daily_sign_section_ready(ctx, timeout):
                         open_reward_page(ctx, timeout)
                         wait_daily_sign_section_ready(ctx, timeout)
+                    save_screenshot(ctx.driver, f"retry_{sign_attempt}_before_{account_label or 'signin'}.png")
                     # 上一轮可能其实成功了只是状态未同步，刷新后复查
                     retry_done = detect_daily_sign_done_pattern(ctx.driver)
                     retry_points = read_current_points(ctx, timeout=timeout)
@@ -1282,6 +1296,7 @@ def run():
                 earn = find_daily_sign_claim_button(ctx, timeout)
                 btn_text = re.sub(r"\s+", " ", (earn.get_attribute("innerText") or earn.text or "").strip())
                 logger.info(f"点击每日签到按钮: [{btn_text}]")
+                save_screenshot(ctx.driver, f"before_click_{account_label or 'signin'}.png")
                 try:
                     if earn.is_displayed():
                         earn.click()
@@ -1379,6 +1394,7 @@ def run():
                 except Exception as e:
                     logger.debug(f"主页面签到状态回查失败: {e}")
 
+            save_screenshot(ctx.driver, f"final_state_{account_label or 'signin'}.png")
             if current_points is not None:
                 gain = (current_points - start_points) if start_points is not None else 0
                 logger.info(f"当前剩余积分: {current_points} | +{gain} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
