@@ -1229,137 +1229,181 @@ def run():
         except Exception as e:
             logger.debug(f"拟人预热失败（忽略）: {e}")
 
-        # 1. 先检查“每日签到”模块内部是否已经显示完成状态
-        done_pattern = detect_daily_sign_done_pattern(ctx.driver)
-        if done_pattern:
-            logger.info(f"今日已签到（每日签到模块检测到：{done_pattern}），跳过签到流程")
-            current_points = read_current_points(ctx, timeout=timeout)
-            if current_points is not None:
-                gain = (current_points - start_points) if start_points is not None else 0
-                logger.info(f"当前剩余积分: {current_points} | +{gain} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
-            success = True
-            return
-
-        # 2. 寻找并点击“每日签到”模块内的领取按钮
-        original_window_handle = ctx.driver.current_window_handle
-        window_handles_before_click = set(ctx.driver.window_handles)
-        try:
-            earn = find_daily_sign_claim_button(ctx, timeout)
-            btn_text = re.sub(r"\s+", " ", (earn.get_attribute("innerText") or earn.text or "").strip())
-            logger.info(f"点击每日签到按钮: [{btn_text}]")
-            try:
-                if earn.is_displayed():
-                    earn.click()
-                else:
-                    logger.warning("每日签到按钮在当前布局中不可见，改用 JS 触发点击事件")
-                    ctx.driver.execute_script("arguments[0].click();", earn)
-            except Exception:
-                ctx.driver.execute_script("arguments[0].click();", earn)
-        except TimeoutException:
+        # 签到主循环：完整流程确认未成功后，刷新页面重新点击"去签到"重试。
+        # 严禁在验证码挑战未完成时重复点奖励（会叠加挑战 → 403，见 HANDOVER.md）；
+        # 本重试只在 40s 状态校验失败后进行，此时已回主文档、挑战已结束。
+        max_sign_attempts = max(1, int(os.environ.get("SIGNIN_RETRY_LIMIT", "2")))
+        for sign_attempt in range(1, max_sign_attempts + 1):
+            if sign_attempt > 1:
+                logger.info(f"===== 第 {sign_attempt}/{max_sign_attempts} 次签到重试 =====")
+                try:
+                    ctx.driver.switch_to.default_content()
+                    ctx.driver.refresh()
+                    dismiss_modal_confirm(ctx.driver, 2.0)
+                    if not wait_daily_sign_section_ready(ctx, timeout):
+                        open_reward_page(ctx, timeout)
+                        wait_daily_sign_section_ready(ctx, timeout)
+                    # 上一轮可能其实成功了只是状态未同步，刷新后复查
+                    retry_done = detect_daily_sign_done_pattern(ctx.driver)
+                    retry_points = read_current_points(ctx, timeout=timeout)
+                    if retry_done:
+                        logger.info(f"刷新后检测到已完成（{retry_done}），确认签到成功")
+                        if retry_points is not None:
+                            current_points = retry_points
+                        success = True
+                        break
+                    if retry_points is not None:
+                        if start_points is not None and retry_points > start_points:
+                            logger.info("刷新后检测到积分已增加，确认签到成功！")
+                            current_points = retry_points
+                            success = True
+                            break
+                        start_points = retry_points  # 以刷新后的积分作为本轮起点
+                    cool = random.uniform(8, 15)
+                    logger.info(f"重试前冷却 {cool:.1f} 秒，降低风控评分")
+                    time.sleep(cool)
+                except Exception as refresh_err:
+                    logger.warning(f"重试前刷新页面失败: {refresh_err}")
+            # 1. 先检查“每日签到”模块内部是否已经显示完成状态
             done_pattern = detect_daily_sign_done_pattern(ctx.driver)
             if done_pattern:
                 logger.info(f"今日已签到（每日签到模块检测到：{done_pattern}），跳过签到流程")
+                current_points = read_current_points(ctx, timeout=timeout)
+                if current_points is not None:
+                    gain = (current_points - start_points) if start_points is not None else 0
+                    logger.info(f"当前剩余积分: {current_points} | +{gain} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
                 success = True
                 return
-            header_text = get_daily_sign_header_text(ctx.driver)
-            card_text = get_daily_sign_card_text(ctx.driver)
-            button_details = get_daily_sign_button_diagnostic(ctx.driver)
-            logger.error(f"每日签到按钮定位失败诊断: header_text=[{header_text}], card_text=[{card_text[:180]}], candidates=[{button_details}]")
-            raise Exception("未找到每日签到领取按钮，且每日签到模块未显示已签到状态")
 
-        logger.info("处理验证码")
-        iframe_entered = False
-        try:
-            switch_to_new_window_if_opened(ctx.driver, window_handles_before_click)
-            log_sign_modal_diagnostic(ctx.driver, "点击卡片按钮后")
+            # 2. 寻找并点击“每日签到”模块内的领取按钮
+            original_window_handle = ctx.driver.current_window_handle
+            window_handles_before_click = set(ctx.driver.window_handles)
             try:
-                switch_to_visible_captcha_frame(ctx.driver, timeout=max(8, timeout))
-                iframe_entered = True
-            except TimeoutException:
-                # 新版前端：点击“去签到”后先弹出“每日签到”弹窗，需在弹窗中点击奖励按钮才会触发验证码
-                if not click_daily_sign_reward_button(ctx.driver, timeout=max(8, timeout)):
-                    raise
-                # 关键：点完奖励后【绝不再重新点击】。
-                # 雨云自家验证码(cap.rainyun.cn)对低风险会话是“无感放行”：
-                # 不弹 iframe，点一下等 20-40s 自动通过(实测 30s 内 API 全 200、签到完成)。
-                # 之前 15s 等不到 iframe 就再点一次，等于在第一个挑战未完成时又发起新挑战，
-                # 服务端判异常 → 全部 403。所以这里只耐心等 iframe(可见挑战)，
-                # 等不到就当作无感放行处理，把判定交给后面的签到状态核验。
+                earn = find_daily_sign_claim_button(ctx, timeout)
+                btn_text = re.sub(r"\s+", " ", (earn.get_attribute("innerText") or earn.text or "").strip())
+                logger.info(f"点击每日签到按钮: [{btn_text}]")
                 try:
-                    switch_to_visible_captcha_frame(ctx.driver, timeout=25)
+                    if earn.is_displayed():
+                        earn.click()
+                    else:
+                        logger.warning("每日签到按钮在当前布局中不可见，改用 JS 触发点击事件")
+                        ctx.driver.execute_script("arguments[0].click();", earn)
+                except Exception:
+                    ctx.driver.execute_script("arguments[0].click();", earn)
+            except TimeoutException:
+                done_pattern = detect_daily_sign_done_pattern(ctx.driver)
+                if done_pattern:
+                    logger.info(f"今日已签到（每日签到模块检测到：{done_pattern}），跳过签到流程")
+                    success = True
+                    return
+                header_text = get_daily_sign_header_text(ctx.driver)
+                card_text = get_daily_sign_card_text(ctx.driver)
+                button_details = get_daily_sign_button_diagnostic(ctx.driver)
+                logger.error(f"每日签到按钮定位失败诊断: header_text=[{header_text}], card_text=[{card_text[:180]}], candidates=[{button_details}]")
+                raise Exception("未找到每日签到领取按钮，且每日签到模块未显示已签到状态")
+
+            logger.info("处理验证码")
+            iframe_entered = False
+            try:
+                switch_to_new_window_if_opened(ctx.driver, window_handles_before_click)
+                log_sign_modal_diagnostic(ctx.driver, "点击卡片按钮后")
+                try:
+                    switch_to_visible_captcha_frame(ctx.driver, timeout=max(8, timeout))
                     iframe_entered = True
                 except TimeoutException:
-                    logger.info("25s 内无验证码 iframe —— 判定为无感放行路径，继续核验签到状态")
-            if iframe_entered and not process_captcha(ctx):
-                logger.error(f"验证码重试次数过多，任务失败。当前页面状态: {ctx.driver.current_url}")
-                raise Exception("验证码识别重试次数过多，签到失败")
-        except TimeoutException:
-            # 诊断：风控拦截时常见“DOM 里只有占位 iframe + /user 403”，把现状打出来便于复盘。
-            # 注意：腾讯新版本可能改用非 iframe 渲染（console 有验证码日志但无 tcaptcha iframe），
-            # 这里把页面里「所有 iframe」与「疑似验证码元素」全部打出来。
-            try:
-                all_frames = ctx.driver.find_elements(By.TAG_NAME, "iframe")
-                frame_desc = []
-                for f in all_frames:
+                    # 新版前端：点击“去签到”后先弹出“每日签到”弹窗，需在弹窗中点击奖励按钮才会触发验证码
+                    if not click_daily_sign_reward_button(ctx.driver, timeout=max(8, timeout)):
+                        raise
+                    # 关键：点完奖励后【绝不再重新点击】。
+                    # 雨云自家验证码(cap.rainyun.cn)对低风险会话是“无感放行”：
+                    # 不弹 iframe，点一下等 20-40s 自动通过(实测 30s 内 API 全 200、签到完成)。
+                    # 之前 15s 等不到 iframe 就再点一次，等于在第一个挑战未完成时又发起新挑战，
+                    # 服务端判异常 → 全部 403。所以这里只耐心等 iframe(可见挑战)，
+                    # 等不到就当作无感放行处理，把判定交给后面的签到状态核验。
                     try:
-                        s = f.size or {}
-                        frame_desc.append(
-                            f"id={f.get_attribute('id')} src={str(f.get_attribute('src'))[:60]} "
-                            f"{s.get('width')}x{s.get('height')}")
-                    except Exception:
-                        continue
-                logger.warning(f"未检测到可见验证码 iframe；页面全部 iframe ({len(all_frames)}): {frame_desc}")
-                # 疑似验证码元素（div 渲染的验证码）
-                suspects = ctx.driver.execute_script(
-                    "return Array.from(document.querySelectorAll('iframe, [id*=\"tc\"], [class*=\"tcaptcha\"], [class*=\"captcha\"]'))"
-                    ".slice(0, 20).map(function(e){return e.tagName+'#'+e.id+'.'+String(e.className).slice(0,50)})")
-                logger.warning(f"疑似验证码元素: {suspects}")
+                        switch_to_visible_captcha_frame(ctx.driver, timeout=25)
+                        iframe_entered = True
+                    except TimeoutException:
+                        logger.info("25s 内无验证码 iframe —— 判定为无感放行路径，继续核验签到状态")
+                if iframe_entered and not process_captcha(ctx):
+                    logger.error(f"验证码重试次数过多，任务失败。当前页面状态: {ctx.driver.current_url}")
+                    raise Exception("验证码识别重试次数过多，签到失败")
+            except TimeoutException:
+                # 诊断：风控拦截时常见“DOM 里只有占位 iframe + /user 403”，把现状打出来便于复盘。
+                # 注意：腾讯新版本可能改用非 iframe 渲染（console 有验证码日志但无 tcaptcha iframe），
+                # 这里把页面里「所有 iframe」与「疑似验证码元素」全部打出来。
                 try:
-                    os.makedirs("captcha_debug", exist_ok=True)
-                    with open(os.path.join("captcha_debug", "page_no_iframe.png"), "wb") as fh:
-                        fh.write(ctx.driver.get_screenshot_as_png())
-                    logger.info("已保存无 iframe 现场截图 captcha_debug/page_no_iframe.png")
+                    all_frames = ctx.driver.find_elements(By.TAG_NAME, "iframe")
+                    frame_desc = []
+                    for f in all_frames:
+                        try:
+                            s = f.size or {}
+                            frame_desc.append(
+                                f"id={f.get_attribute('id')} src={str(f.get_attribute('src'))[:60]} "
+                                f"{s.get('width')}x{s.get('height')}")
+                        except Exception:
+                            continue
+                    logger.warning(f"未检测到可见验证码 iframe；页面全部 iframe ({len(all_frames)}): {frame_desc}")
+                    # 疑似验证码元素（div 渲染的验证码）
+                    suspects = ctx.driver.execute_script(
+                        "return Array.from(document.querySelectorAll('iframe, [id*=\"tc\"], [class*=\"tcaptcha\"], [class*=\"captcha\"]'))"
+                        ".slice(0, 20).map(function(e){return e.tagName+'#'+e.id+'.'+String(e.className).slice(0,50)})")
+                    logger.warning(f"疑似验证码元素: {suspects}")
+                    try:
+                        os.makedirs("captcha_debug", exist_ok=True)
+                        with open(os.path.join("captcha_debug", "page_no_iframe.png"), "wb") as fh:
+                            fh.write(ctx.driver.get_screenshot_as_png())
+                        logger.info("已保存无 iframe 现场截图 captcha_debug/page_no_iframe.png")
+                    except Exception as e:
+                        logger.debug(f"保存现场截图失败: {e}")
+                except Exception:
+                    logger.warning("未检测到可见验证码 iframe，已检查签到弹窗，继续核验签到状态")
+            finally:
+                ctx.driver.switch_to.default_content()
+
+            # 3. 验证码处理后，确认“每日签到”模块确实变为完成状态（或积分增加）
+            # 雨云自家验证码(cap.rainyun.cn)对低风险会话是「无感放行」：根本不弹点选题，
+            # 点完奖励等 20-40s 自动通过（实测 30s 内 API 全 200、签到完成）。
+            # 所以这里轮询久一点（40s），避免把成功误判为失败。
+            done_pattern = wait_daily_sign_done_pattern(ctx.driver, timeout=40)
+            time.sleep(2)
+            current_points = read_current_points(ctx, timeout=timeout)
+
+            # 若签到在新窗口完成但状态/余额只同步回主页面，再到主页面补做一次核验。
+            if not done_pattern and (current_points is None or start_points is None or current_points <= start_points):
+                try:
+                    if original_window_handle in ctx.driver.window_handles and ctx.driver.current_window_handle != original_window_handle:
+                        ctx.driver.switch_to.window(original_window_handle)
+                        done_pattern = wait_daily_sign_done_pattern(ctx.driver, timeout=3)
+                        current_points = read_current_points(ctx, timeout=3)
                 except Exception as e:
-                    logger.debug(f"保存现场截图失败: {e}")
-            except Exception:
-                logger.warning("未检测到可见验证码 iframe，已检查签到弹窗，继续核验签到状态")
-        finally:
-            ctx.driver.switch_to.default_content()
+                    logger.debug(f"主页面签到状态回查失败: {e}")
 
-        # 3. 验证码处理后，确认“每日签到”模块确实变为完成状态（或积分增加）
-        # 雨云自家验证码(cap.rainyun.cn)对低风险会话是「无感放行」：根本不弹点选题，
-        # 点完奖励等 20-40s 自动通过（实测 30s 内 API 全 200、签到完成）。
-        # 所以这里轮询久一点（40s），避免把成功误判为失败。
-        done_pattern = wait_daily_sign_done_pattern(ctx.driver, timeout=40)
-        time.sleep(2)
-        current_points = read_current_points(ctx, timeout=timeout)
+            if current_points is not None:
+                gain = (current_points - start_points) if start_points is not None else 0
+                logger.info(f"当前剩余积分: {current_points} | +{gain} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
 
-        # 若签到在新窗口完成但状态/余额只同步回主页面，再到主页面补做一次核验。
-        if not done_pattern and (current_points is None or start_points is None or current_points <= start_points):
-            try:
-                if original_window_handle in ctx.driver.window_handles and ctx.driver.current_window_handle != original_window_handle:
-                    ctx.driver.switch_to.window(original_window_handle)
-                    done_pattern = wait_daily_sign_done_pattern(ctx.driver, timeout=3)
-                    current_points = read_current_points(ctx, timeout=3)
-            except Exception as e:
-                logger.debug(f"主页面签到状态回查失败: {e}")
-
-        if current_points is not None:
-            gain = (current_points - start_points) if start_points is not None else 0
-            logger.info(f"当前剩余积分: {current_points} | +{gain} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
-
-        if not done_pattern:
-            header_text = get_daily_sign_header_text(ctx.driver)
-            if start_points is not None and current_points is not None and current_points > start_points:
-                logger.info("检测到积分已增加，确认签到成功！")
+            if not done_pattern:
+                header_text = get_daily_sign_header_text(ctx.driver)
+                if start_points is not None and current_points is not None and current_points > start_points:
+                    logger.info("检测到积分已增加，确认签到成功！")
+                    success = True
+                    break
+                else:
+                    if sign_attempt < max_sign_attempts:
+                        logger.warning(
+                            f"第 {sign_attempt}/{max_sign_attempts} 次签到未生效"
+                            f"（模块文案仍为: [{header_text}]），将刷新页面后重新点击去签到"
+                        )
+                        continue
+                    logger.error(f"签到后状态校验未通过，每日签到模块文案仍为: [{header_text}]")
+                    raise Exception(f"验证码处理后未检测到每日签到完成状态 (当前模块文案: {header_text})")
             else:
-                logger.error(f"签到后状态校验未通过，每日签到模块文案仍为: [{header_text}]")
-                raise Exception(f"验证码处理后未检测到每日签到完成状态 (当前模块文案: {header_text})")
-        else:
-            logger.info(f"每日签到完成确认（模块状态：{done_pattern}）")
+                logger.info(f"每日签到完成确认（模块状态：{done_pattern}）")
 
-        logger.info("任务执行成功！")
-        success = True
+            logger.info("任务执行成功！")
+            success = True
+            break
         
     except Exception as e:
         logger.error(f"脚本执行异常终止: {e}")
