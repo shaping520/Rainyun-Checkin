@@ -547,7 +547,10 @@ def process_captcha(ctx: RuntimeContext, retry_count: int = 0):
                 time.sleep(5)
                 result_el = ctx.wait.until(EC.presence_of_element_located((By.XPATH, '//*[@id="tcOperation"]')))
                 if 'show-success' in result_el.get_attribute("class"):
-                    logger.info("验证码通过")
+                    if retry_count > 0:
+                        logger.info(f"验证码通过（重试 {retry_count} 次后成功）")
+                    else:
+                        logger.info("验证码通过")
                     return True
                 else:
                     logger.error("验证码未通过，正在重试")
@@ -1143,6 +1146,7 @@ def run():
         max_delay = int(os.environ.get("MAX_DELAY", "90"))
         user = os.environ.get("RAINYUN_USER", "")
         pwd = os.environ.get("RAINYUN_PWD", "")
+        account_label = os.environ.get("ACCOUNT_LABEL", "")
         # GitHub Action 无状态
         debug = True
         # 自动检测运行环境：Linux 上默认走 CI/容器分支（可用 RAINYUN_FORCE_LINUX=1 覆盖），
@@ -1154,7 +1158,7 @@ def run():
             logger.error("请设置 RAINYUN_USER 和 RAINYUN_PWD 环境变量")
             return
 
-        logger.info(f"━━━━━━ 雨云签到 v{APP_VERSION} ━━━━━━")
+        logger.info(f"━━━━━━ 雨云签到 v{APP_VERSION}{' ' + account_label if account_label else ''} ━━━━━━")
 
         delay = random.randint(0, max_delay)
         delay_sec = random.randint(0, 60)
@@ -1231,7 +1235,8 @@ def run():
             logger.info(f"今日已签到（每日签到模块检测到：{done_pattern}），跳过签到流程")
             current_points = read_current_points(ctx, timeout=timeout)
             if current_points is not None:
-                logger.info(f"当前剩余积分: {current_points:,} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
+                gain = (current_points - start_points) if start_points is not None else 0
+                logger.info(f"当前剩余积分: {current_points} | +{gain} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
             success = True
             return
 
@@ -1340,10 +1345,8 @@ def run():
                 logger.debug(f"主页面签到状态回查失败: {e}")
 
         if current_points is not None:
-            earned_info = ""
-            if start_points is not None and current_points >= start_points:
-                earned_info = f" (本次获得 +{current_points - start_points} 积分)"
-            logger.info(f"当前剩余积分: {current_points}{earned_info} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
+            gain = (current_points - start_points) if start_points is not None else 0
+            logger.info(f"当前剩余积分: {current_points} | +{gain} | 约为 {current_points / POINTS_TO_CNY_RATE:.2f} 元")
 
         if not done_pattern:
             header_text = get_daily_sign_header_text(ctx.driver)
@@ -1374,27 +1377,30 @@ def run():
         # 2. 获取所有日志内容
         log_content = log_capture_string.getvalue()
 
-        # 3. 发送通知：开头附积分摘要，后面跟完整日志
-        logger.info("正在发送通知...")
-        summary_lines = ["━━━━━━ 积分概览 ━━━━━━"]
-        if success:
-            summary_lines.append("签到结果：成功")
+        # 3. 发送通知（NO_SEND=1 时跳过，由 checkin_all.py 汇总后统一发）
+        if os.environ.get("NO_SEND") == "1":
+            logger.info("NO_SEND=1，跳过单账号通知（由汇总脚本统一发送）")
         else:
-            summary_lines.append("签到结果：失败（详见下方日志）")
-        if start_points is not None:
-            summary_lines.append(f"签到前：{start_points:,} 积分（约 ¥{start_points / POINTS_TO_CNY_RATE:.2f}）")
-        else:
-            summary_lines.append("签到前：读取失败")
-        if current_points is not None:
-            summary_lines.append(f"签到后：{current_points:,} 积分（约 ¥{current_points / POINTS_TO_CNY_RATE:.2f}）")
+            logger.info("正在发送通知...")
+            summary_lines = ["━━━━━━ 积分概览 ━━━━━━"]
+            if success:
+                summary_lines.append("签到结果：成功")
+            else:
+                summary_lines.append("签到结果：失败（详见下方日志）")
             if start_points is not None:
-                diff = current_points - start_points
-                summary_lines.append(f"本次变化：{diff:+,} 积分")
-        else:
-            summary_lines.append("签到后：读取失败")
-        summary_lines.append("━━━━━━━━━━━━━━━━━━")
-        content = "\n".join(summary_lines) + "\n\n" + log_content
-        send("雨云签到", content)
+                summary_lines.append(f"签到前：{start_points:,} 积分（约 ¥{start_points / POINTS_TO_CNY_RATE:.2f}）")
+            else:
+                summary_lines.append("签到前：读取失败")
+            if current_points is not None:
+                summary_lines.append(f"签到后：{current_points:,} 积分（约 ¥{current_points / POINTS_TO_CNY_RATE:.2f}）")
+                if start_points is not None:
+                    diff = current_points - start_points
+                    summary_lines.append(f"本次变化：{diff:+,} 积分")
+            else:
+                summary_lines.append("签到后：读取失败")
+            summary_lines.append("━━━━━━━━━━━━━━━━━━")
+            content = "\n".join(summary_lines) + "\n\n" + log_content
+            send("雨云签到", content)
 
         # 4. 释放内存
         log_capture_string.close()
