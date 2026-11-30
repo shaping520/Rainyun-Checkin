@@ -24,6 +24,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.wait import WebDriverWait
 
 from config import (
+    API_BASE_URL,
     APP_BASE_URL,
     APP_VERSION,
     CAPTCHA_RETRY_LIMIT,
@@ -1074,19 +1075,50 @@ def click_daily_sign_dialog_action(driver: WebDriver) -> bool:
     return False
 
 
+def read_points_via_api(ctx: RuntimeContext, timeout: int = 10) -> int | None:
+    """在浏览器上下文里 fetch 用户信息 API 读积分，自动携带完整登录态。
+
+    雨云前端自己就在调这个接口，用浏览器 fetch 能带上 cookie/token，
+    不需要 API Key。签到完成后接口可能短暂 403，此时返回 None，由 DOM 兜底。
+    """
+    script = """
+        var cb = arguments[arguments.length - 1];
+        fetch(arguments[0], {credentials: 'include', headers: {'Accept': 'application/json'}})
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (j) { cb(j ? JSON.stringify(j) : ''); })
+            .catch(function () { cb(''); });
+    """
+    try:
+        ctx.driver.set_script_timeout(timeout)
+        raw = ctx.driver.execute_async_script(script, f"{API_BASE_URL}/user/")
+        if not raw:
+            logger.debug("API 读取积分：无响应")
+            return None
+        data = json.loads(raw)
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
+        points = payload.get("Points")
+        if points is not None:
+            return int(points)
+    except Exception as e:
+        logger.debug(f"API 读取积分失败: {e}")
+    return None
+
 def read_current_points(ctx: RuntimeContext, timeout: int = 15) -> int | None:
-    """读取页面显示的当前剩余积分"""
+    """读取当前剩余积分：优先 API，失败回退页面 DOM。"""
+    api_points = read_points_via_api(ctx)
+    if api_points is not None:
+        return api_points
+
     selectors = (XPATH_CONFIG["POINTS_BY_LABEL"], XPATH_CONFIG["POINTS_HEADER"])
 
     def _find_points_element(driver):
         for xpath in selectors:
             for element in driver.find_elements(By.XPATH, xpath):
                 try:
-                    if element.is_displayed():
-                        raw_text = element.get_attribute("textContent") or element.text or ""
-                        digits = re.findall(r"\d+", raw_text)
-                        if digits:
-                            return int("".join(digits))
+                    raw_text = element.get_attribute("textContent") or element.text or ""
+                    digits = re.findall(r"\d+", raw_text.replace(",", ""))
+                    if digits:
+                        return int("".join(digits))
                 except Exception:
                     continue
         return False
@@ -1097,13 +1129,14 @@ def read_current_points(ctx: RuntimeContext, timeout: int = 15) -> int | None:
         logger.warning(f"获取积分信息失败: {e}")
         return None
 
-
 def run():
     ctx = None
     driver = None
     temp_dir = None
     debug = False
     success = False  # 跟踪签到是否成功，用于设置退出码
+    start_points = None
+    current_points = None
     try:
         # 从环境变量读取配置
         timeout = int(os.environ.get("TIMEOUT", "15"))
@@ -1338,9 +1371,27 @@ def run():
         # 2. 获取所有日志内容
         log_content = log_capture_string.getvalue()
 
-        # 3. 发送通知
+        # 3. 发送通知：开头附积分摘要，后面跟完整日志
         logger.info("正在发送通知...")
-        send("雨云签到", log_content)
+        summary_lines = ["━━━━━━ 积分概览 ━━━━━━"]
+        if success:
+            summary_lines.append("签到结果：成功")
+        else:
+            summary_lines.append("签到结果：失败（详见下方日志）")
+        if start_points is not None:
+            summary_lines.append(f"签到前：{start_points:,} 积分（约 ¥{start_points / POINTS_TO_CNY_RATE:.2f}）")
+        else:
+            summary_lines.append("签到前：读取失败")
+        if current_points is not None:
+            summary_lines.append(f"签到后：{current_points:,} 积分（约 ¥{current_points / POINTS_TO_CNY_RATE:.2f}）")
+            if start_points is not None:
+                diff = current_points - start_points
+                summary_lines.append(f"本次变化：{diff:+,} 积分")
+        else:
+            summary_lines.append("签到后：读取失败")
+        summary_lines.append("━━━━━━━━━━━━━━━━━━")
+        content = "\n".join(summary_lines) + "\n\n" + log_content
+        send("雨云签到", content)
 
         # 4. 释放内存
         log_capture_string.close()
