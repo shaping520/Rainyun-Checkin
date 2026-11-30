@@ -23,11 +23,31 @@ import sys
 
 from notify import send
 
-# 账号配置：(显示名, 用户名 Secret 名, 密码 Secret 名)
-ACCOUNTS = [
-    ("账号1", "RAINYUN_USER", "RAINYUN_PWD"),
-    ("账号2", "RAINYUN_USER_1", "RAINYUN_PWD_1"),
-]
+def load_accounts() -> list[tuple[str, str, str]]:
+    """加载账号列表，返回 [(显示名, 用户名, 密码), ...]。
+
+    优先从 RAINYUN_ACCOUNTS 读取（格式：账号1|密码1&账号2|密码2），
+    这才是真正的两个不同账号（11-20 起一直用它）。
+    只有该变量缺失时才回退到分开的 RAINYUN_USER / RAINYUN_USER_1 Secret。
+    """
+    accounts_str = os.environ.get("RAINYUN_ACCOUNTS", "").strip()
+    if accounts_str:
+        accounts = []
+        for pair in accounts_str.split("&"):
+            parts = pair.split("|", 1)
+            if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+                accounts.append(
+                    (f"账号{len(accounts) + 1}", parts[0].strip(), parts[1].strip())
+                )
+        if accounts:
+            print(f"从 RAINYUN_ACCOUNTS 加载了 {len(accounts)} 个账号", flush=True)
+            return accounts
+
+    # 回退：分开的 Secret（注意 _1 可能与 RAINYUN_USER 是同一账号）
+    return [
+        ("账号1", os.environ.get("RAINYUN_USER", ""), os.environ.get("RAINYUN_PWD", "")),
+        ("账号2", os.environ.get("RAINYUN_USER_1", ""), os.environ.get("RAINYUN_PWD_1", "")),
+    ]
 
 # 需要从日志里提取的关键行（按出现顺序保留）
 KEY_MARKERS = (
@@ -94,12 +114,10 @@ def run_account(label: str, user: str, pwd: str) -> tuple[bool, list[str]]:
 
 def main() -> None:
     results = []
-    for label, user_key, pwd_key in ACCOUNTS:
-        user = os.environ.get(user_key, "")
-        pwd = os.environ.get(pwd_key, "")
+    for label, user, pwd in load_accounts():
         if not user or not pwd:
             # 凭据缺失也算一个账号，记录失败行
-            line = f"{label}：缺少 {user_key} / {pwd_key} 环境变量"
+            line = f"{label}：缺少账号凭据（检查 RAINYUN_ACCOUNTS 格式）"
             print(line, flush=True)
             results.append((label, False, [line]))
             continue
