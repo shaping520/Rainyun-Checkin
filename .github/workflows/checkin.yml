@@ -37,6 +37,9 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y xvfb libasound2t64 || sudo apt-get install -y xvfb || true
+        # 安装中文字体：Xvfb 截图默认无中文字体，页面中文会显示成方框，便于排查验证框内容
+        sudo apt-get install -y fonts-noto-cjk fonts-wqy-microhei || sudo apt-get install -y fonts-wqy-zenhei || true
+        fc-cache -f -v >/dev/null 2>&1 || true
         # browser-actions/setup-chrome 导出 CHROME_BIN / CHROME_DRIVER；
         # rainyun.py 读 CHROMEDRIVER_PATH，这里补一次映射（若该变量已存在则跳过）。
         if [ -n "$CHROME_DRIVER" ]; then
