@@ -954,6 +954,124 @@ def save_screenshot(driver: WebDriver, name: str) -> None:
         logger.warning(f"保存截图 {name} 失败: {e}")
 
 
+def try_click_verify_checkbox(ctx: RuntimeContext, timeout: int = 8) -> bool:
+    """检测并点击点奖励后弹出的「勾选验证框」里的勾选框，触发真正的验证码。
+
+    雨云新验证：点奖励后弹出非 iframe 的勾选框（时钟图标 + 方形勾选框 + 输入框），
+    必须点勾选框才会下发验证码 iframe。脚本原先只等 tcaptcha iframe，等不到就误判
+    「无感放行」，干等 40s 后签到未完成。本函数扫描主文档 + 所有 iframe 里的候选
+    勾选框（input[checkbox]/role=checkbox/class 含 checkbox|agree|captcha|verify），
+    用真实鼠标点击，并输出诊断。返回是否点到了候选。
+    """
+    driver = ctx.driver
+    selectors = (
+        "input[type='checkbox']",
+        "[role='checkbox']",
+        "[class*='checkbox' i]",
+        "[class*='check-box' i]",
+        "[class*='agree' i]",
+        "[class*='captcha' i]",
+        "[class*='verify' i]",
+        "[class*='slider' i]",
+    )
+    candidates = []  # (frame_idx 或 None, 元素, 诊断dict)
+
+    def scan(fidx):
+        found = []
+        for sel in selectors:
+            try:
+                for el in driver.find_elements(By.CSS_SELECTOR, sel):
+                    try:
+                        if not el.is_displayed():
+                            continue
+                        info = {
+                            "sel": sel,
+                            "tag": el.tag_name,
+                            "id": el.get_attribute("id"),
+                            "cls": (el.get_attribute("class") or "")[:70],
+                            "text": (el.get_attribute("innerText") or el.text or "")[:40],
+                            "size": el.size,
+                        }
+                        if not any(x[2]["id"] == info["id"] and x[2]["cls"] == info["cls"]
+                                   for x in found):
+                            found.append((fidx, el, info))
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        return found
+
+    try:
+        driver.switch_to.default_content()
+        candidates += scan(None)
+        frames = driver.find_elements(By.TAG_NAME, "iframe")
+        for i in range(len(frames)):
+            try:
+                driver.switch_to.default_content()
+                driver.switch_to.frame(frames[i])
+                candidates += scan(i)
+            except Exception:
+                continue
+    finally:
+        driver.switch_to.default_content()
+
+    logger.info(f"勾选验证框候选数: {len(candidates)}")
+    for fidx, el, info in candidates[:10]:
+        logger.info(f"  候选 frame={fidx}: {info}")
+
+    if not candidates:
+        # 兜底诊断：列出页面上所有可见的「小尺寸可交互元素」和全部 iframe 的 src，
+        # 便于下次精确补充选择器（验证勾选框通常是 12~60px 的小方块/图标）。
+        try:
+            driver.switch_to.default_content()
+            dump = driver.execute_script("""
+                var out=[];
+                document.querySelectorAll('*').forEach(function(e){
+                    try{
+                        var s=getComputedStyle(e), r=e.getBoundingClientRect();
+                        if(s.display==='none'||s.visibility==='hidden'||r.width<8||r.height<8||r.width>160||r.height>160) return;
+                        var cls=String(e.className||'').slice(0,50);
+                        if(!cls && !e.getAttribute('role') && e.tagName!=='INPUT') return;
+                        out.push(e.tagName.toLowerCase()+'#'+(e.id||'')+'.'+cls+
+                                 '[role='+(e.getAttribute('role')||'')+',txt='+(e.innerText||'').trim().slice(0,20)+']');
+                    }catch(err){}
+                });
+                return out.slice(0,40);
+            """)
+            logger.info(f"兜底-可见小元素: {dump}")
+        except Exception as e:
+            logger.warning(f"兜底诊断失败: {e}")
+        try:
+            frames = driver.find_elements(By.TAG_NAME, "iframe")
+            logger.info(f"兜底-页面 iframe({len(frames)}): " +
+                        str([(f.get_attribute("id"), str(f.get_attribute("src"))[:80], f.size)
+                             for f in frames]))
+        except Exception as e:
+            logger.warning(f"兜底 iframe 诊断失败: {e}")
+        return False
+
+    from selenium.webdriver.common.action_chains import ActionChains
+    for fidx, el, info in candidates[:6]:
+        try:
+            driver.switch_to.default_content()
+            if fidx is not None:
+                driver.switch_to.frame(frames[fidx])
+            if not el.is_displayed():
+                continue
+            logger.info(f"点击勾选框候选: frame={fidx} {info['sel']} class=[{info['cls']}]")
+            save_screenshot(driver, "before_checkbox_click.png")
+            ActionChains(driver).move_to_element(el).click().perform()
+            save_screenshot(driver, "after_checkbox_click.png")
+            logger.info("已点击勾选框")
+            driver.switch_to.default_content()
+            return True
+        except Exception as e:
+            logger.warning(f"点击勾选框候选失败: {e}")
+            continue
+    driver.switch_to.default_content()
+    return False
+
+
 def log_sign_modal_diagnostic(driver: WebDriver, stage: str) -> None:
     """输出弹窗/奖励按钮状态诊断，帮助定位新版签到弹窗交互问题。"""
     try:
@@ -1339,7 +1457,18 @@ def run():
                         switch_to_visible_captcha_frame(ctx.driver, timeout=25)
                         iframe_entered = True
                     except TimeoutException:
-                        logger.info("25s 内无验证码 iframe —— 判定为无感放行路径，继续核验签到状态")
+                        # 新版验证：点奖励后弹出「非 iframe 的勾选框」，必须点勾选框才下发验证码。
+                        # 之前把「无 iframe」一律当无感放行，实际是没点这个勾选框 → 签到卡住。
+                        logger.info("25s 内无验证码 iframe，检测是否有勾选验证框需要点击")
+                        if try_click_verify_checkbox(ctx):
+                            logger.info("已点击勾选框，等待验证码 iframe 下发")
+                            try:
+                                switch_to_visible_captcha_frame(ctx.driver, timeout=20)
+                                iframe_entered = True
+                            except TimeoutException:
+                                logger.info("点击勾选框后仍无 iframe —— 可能已无感放行，继续核验签到状态")
+                        else:
+                            logger.info("未发现勾选验证框 —— 判定为无感放行路径，继续核验签到状态")
                 if iframe_entered and not process_captcha(ctx):
                     logger.error(f"验证码重试次数过多，任务失败。当前页面状态: {ctx.driver.current_url}")
                     raise Exception("验证码识别重试次数过多，签到失败")
