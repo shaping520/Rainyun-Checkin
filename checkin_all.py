@@ -34,12 +34,14 @@ KEY_MARKERS = (
     "雨云签到 v",       # 标题横幅
     "登录成功",
     "验证码通过",
-    "未触发验证码",
     "当前剩余积分:",
+    "今日已签到",       # 跳过路径
     "任务执行成功",
     "脚本执行异常终止",
     "请设置 RAINYUN_USER",
 )
+# 这些词出现时排除该行（登录阶段的"未触发验证码"不是签到验证码，会误导）
+EXCLUDE_MARKERS = ("未触发验证码",)
 
 
 def run_account(label: str, user: str, pwd: str) -> tuple[bool, list[str]]:
@@ -78,6 +80,8 @@ def run_account(label: str, user: str, pwd: str) -> tuple[bool, list[str]]:
         # 只保留带日志格式的行，避免混入 print 提示
         if " - INFO - " not in stripped and " - ERROR - " not in stripped \
                 and " - WARNING - " not in stripped:
+            continue
+        if any(marker in stripped for marker in EXCLUDE_MARKERS):
             continue
         if any(marker in stripped for marker in KEY_MARKERS):
             key_lines.append(stripped)
