@@ -48,12 +48,11 @@ jobs:
     - name: 运行签到（双账号汇总）— Xvfb 真实渲染
       run: xvfb-run -a -s "-screen 0 1920x1080x24" python -u checkin_all.py
       env:
-        # 账号1
+        # 真正的两个账号（格式：账号1|密码1&账号2|密码2），11-20 起一直用它
+        RAINYUN_ACCOUNTS: ${{ secrets.RAINYUN_ACCOUNTS }}
+        # 回退用的单账号凭据
         RAINYUN_USER: ${{ secrets.RAINYUN_USER }}
         RAINYUN_PWD: ${{ secrets.RAINYUN_PWD }}
-        # 账号2（仓库里存为 _1）
-        RAINYUN_USER_1: ${{ secrets.RAINYUN_USER_1 }}
-        RAINYUN_PWD_1: ${{ secrets.RAINYUN_PWD_1 }}
         # 通知
         QYWX_KEY: ${{ secrets.QYWX_KEY }}
         CAPTCHA_RETRY_LIMIT: "5"
